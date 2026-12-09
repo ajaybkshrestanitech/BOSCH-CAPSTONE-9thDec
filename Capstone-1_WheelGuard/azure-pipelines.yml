@@ -1,0 +1,116 @@
+# WheelGuard ECU feature - CI/CD (Capstone A)
+trigger:
+  branches: { include: [ main ] }
+  tags: { include: [ 'v*' ] }
+
+variables:
+  feedName: 'BoschCapstone/ecu-firmware'      # <project>/<feed>
+  packageName: 'wheelguard-fw'
+  fwVersion: '1.0.$(Build.BuildId)'
+
+stages:
+- stage: Build
+  displayName: 'Build & unit test'
+  jobs:
+  - job: HostTests
+    pool: { vmImage: ubuntu-latest }
+    steps:
+    - script: make test
+      displayName: 'Host unit tests (gcc)'
+    - task: PublishTestResults@2
+      condition: succeededOrFailed()
+      inputs: { testResultsFormat: JUnit, testResultsFiles: 'test-results.xml', testRunTitle: 'WheelGuard unit tests' }
+  - job: ArmBuild
+    pool: { vmImage: ubuntu-latest }
+    strategy:
+      matrix:
+        Debug:   { VARIANT: Debug }
+        Release: { VARIANT: Release }
+    steps:
+    - script: sudo apt-get update -qq && sudo apt-get install -y -qq gcc-arm-none-eabi binutils-arm-none-eabi
+      displayName: 'Install GCC Arm toolchain'
+    - script: make arm VARIANT=$(VARIANT)
+      displayName: 'Cortex-M0+ build ($(VARIANT))'
+    - publish: build/$(VARIANT)
+      artifact: fw-$(VARIANT)
+
+- stage: StaticAnalysis
+  displayName: 'MISRA / static analysis'
+  dependsOn: []                      # runs in parallel with Build
+  jobs:
+  - job: Cppcheck
+    pool: { vmImage: ubuntu-latest }
+    steps:
+    - script: sudo apt-get update -qq && sudo apt-get install -y -qq cppcheck && make misra
+      displayName: 'cppcheck + MISRA addon (findings fail the build)'
+
+- stage: Package
+  dependsOn: [ Build, StaticAnalysis ]
+  condition: and(succeeded(), ne(variables['Build.Reason'], 'PullRequest'))
+  jobs:
+  - job: Publish
+    pool: { vmImage: ubuntu-latest }
+    steps:
+    - download: current
+      artifact: fw-Release
+    - script: |
+        set -e
+        cd $(Pipeline.Workspace)/fw-Release
+        sha256sum libwheelguard.a > SHA256SUMS
+        printf '{"product":"wheelguard","version":"%s","commit":"%s","build":"%s"}\n' \
+          "$(fwVersion)" "$(Build.SourceVersion)" "$(Build.BuildNumber)" > manifest.json
+      displayName: 'Manifest + checksum'
+    - task: UniversalPackages@0
+      inputs:
+        command: publish
+        publishDirectory: '$(Pipeline.Workspace)/fw-Release'
+        feedsToUsePublish: internal
+        vstsFeedPublish: '$(feedName)'
+        vstsFeedPackagePublish: '$(packageName)'
+        versionOption: custom
+        versionPublish: '$(fwVersion)'
+
+- stage: Dev
+  dependsOn: Package
+  jobs:
+  - deployment: DeployDev
+    pool: { vmImage: ubuntu-latest }
+    environment: wheelguard-dev
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+          - script: echo "Firmware $(fwVersion) available in feed for Dev bench"
+
+- stage: HIL
+  dependsOn: Dev
+  condition: and(succeeded(), eq(variables['RUN_HIL'], 'true'))   # queue-time variable RUN_HIL=true when the board is connected
+  jobs:
+  - deployment: FlashAndSmoke
+    pool:
+      name: HIL-Pool
+      demands: [ 'hil -equals kl25z' ]
+    environment: wheelguard-hil
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+          - checkout: self
+          - script: python hil/flash_kl25z.py --bin firmware/kl25z/wheelguard.bin --method msd
+          - script: python hil/smoke_test.py --port $(HIL_COM_PORT) --expect "BOOT OK WG" --junit hil.xml
+          - task: PublishTestResults@2
+            condition: succeededOrFailed()
+            inputs: { testResultsFormat: JUnit, testResultsFiles: hil.xml, testRunTitle: 'HIL smoke' }
+
+- stage: Release
+  dependsOn: [ Dev, HIL ]
+  condition: and(in(dependencies.Dev.result, 'Succeeded'), in(dependencies.HIL.result, 'Succeeded', 'Skipped'), startsWith(variables['Build.SourceBranch'], 'refs/tags/v'))
+  jobs:
+  - deployment: Promote
+    pool: { vmImage: ubuntu-latest }
+    environment: wheelguard-release        # checks: Safety + Quality approvals, branch control (tags v*)
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+          - script: echo "Promote $(packageName) $(fwVersion) to the @Release view (Artifacts > feed > package > Promote)"
