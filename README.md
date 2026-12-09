@@ -1,2 +1,1 @@
-# BOSCH-CAPSTONE-9thDec
-BOSCH-CAPSTONE-9thDec
+# Put the KL25Z image here (built from the MCUXpresso SDK starter project + this library)
